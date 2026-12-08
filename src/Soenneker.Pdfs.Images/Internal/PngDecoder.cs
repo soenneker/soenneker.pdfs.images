@@ -101,8 +101,14 @@ internal sealed class PngDecoder
         int components = _type is 0 or 4 ? 1 : 3;
         int sampleBytes = _depth == 16 ? 2 : 1;
         int pixelBytes = components * sampleBytes;
-        byte[] color = new byte[checked(_width * _height * pixelBytes)];
-        byte[]? alpha = _type is 4 or 6 || _transparency is not null ? new byte[checked(_width * _height * sampleBytes)] : null;
+        // Adam7 passes revisit earlier rows. Sequential PNGs only need one decoded row.
+        int bufferedPixels = _interlaced ? checked(_width * _height) : _width;
+        byte[] color = new byte[checked(bufferedPixels * pixelBytes)];
+        byte[]? alpha = _type is 4 or 6 || _transparency is not null ? new byte[checked(bufferedPixels * sampleBytes)] : null;
+        using var colorOutput = new MemoryStream();
+        using var alphaOutput = alpha is null ? null : new MemoryStream();
+        using var colorEncoder = new ZLibStream(colorOutput, CompressionLevel.Fastest, true);
+        using var alphaEncoder = alphaOutput is null ? null : new ZLibStream(alphaOutput, CompressionLevel.Fastest, true);
         using var inflater = new ZLibStream(compressed, CompressionMode.Decompress);
         uint adlerA = 1, adlerB = 0;
         ReadOnlySpan<(int X, int Y, int Dx, int Dy)> passes = _interlaced
@@ -134,8 +140,13 @@ internal sealed class PngDecoder
                 {
                     for (int c = 0; c < _channels; c++, sample++)
                         samples[c] = ReadSample(row, sample);
-                    int index = y * _width + x;
+                    int index = _interlaced ? y * _width + x : x;
                     WritePixel(samples, color.AsSpan(index * pixelBytes, pixelBytes), alpha, index, components);
+                }
+                if (!_interlaced)
+                {
+                    colorEncoder.Write(color);
+                    alphaEncoder?.Write(alpha!);
                 }
                 (row, prior) = (prior, row);
             }
@@ -145,9 +156,19 @@ internal sealed class PngDecoder
             throw new InvalidDataException("PNG contains excess pixel data.");
         if (compressed.Length < 6 || BinaryPrimitives.ReadUInt32BigEndian(compressed.GetBuffer().AsSpan((int)compressed.Length - 4)) != ((adlerB << 16) | adlerA))
             throw new InvalidDataException("Invalid or missing PNG zlib checksum.");
+        if (_interlaced)
+        {
+            WritePlane(colorEncoder, color, token);
+            if (alpha is not null)
+                WritePlane(alphaEncoder!, alpha, token);
+        }
+
+        // Finish the zlib streams before handing their payloads to the PDF writer.
+        colorEncoder.Dispose();
+        alphaEncoder?.Dispose();
         string space = components == 1 ? "/DeviceGray" : "/DeviceRGB";
         return new PdfImage(_width, _height, $"/ColorSpace {space} /BitsPerComponent {sampleBytes * 8} /Filter /FlateDecode",
-            Compress(color, token), alpha is null ? null : Compress(alpha, token), AlphaBits: sampleBytes * 8);
+            colorOutput.GetBuffer().AsMemory(0, (int)colorOutput.Length), alphaOutput?.ToArray(), AlphaBits: sampleBytes * 8);
     }
 
     private int ReadSample(byte[] row, int sample)
@@ -209,20 +230,15 @@ internal sealed class PngDecoder
         return a <= b && a <= c ? left : b <= c ? up : upperLeft;
     }
 
-    private static byte[] Compress(byte[] data, CancellationToken token)
+    private static void WritePlane(ZLibStream encoder, byte[] data, CancellationToken token)
     {
-        using var output = new MemoryStream();
-        using (var encoder = new ZLibStream(output, CompressionLevel.Fastest, true))
+        for (int i = 0; i < data.Length;)
         {
-            for (int i = 0; i < data.Length;)
-            {
-                token.ThrowIfCancellationRequested();
-                int count = Math.Min(65536, data.Length - i);
-                encoder.Write(data, i, count);
-                i += count;
-            }
+            token.ThrowIfCancellationRequested();
+            int count = Math.Min(65536, data.Length - i);
+            encoder.Write(data, i, count);
+            i += count;
         }
-        return output.ToArray();
     }
 
     private static void UpdateAdler(ReadOnlySpan<byte> bytes, ref uint a, ref uint b)
