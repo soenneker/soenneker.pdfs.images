@@ -35,8 +35,8 @@ For a single image stream, call `WriteAsync(image, destination, options, cancell
 | 8-bit baseline, extended sequential, and progressive JPEG | Original compressed scan data, including grayscale, RGB and CMYK images |
 | Static PNG | Grayscale or RGB with lossless compression, including indexed color, Adam7 interlacing, alpha channels and transparency keys |
 
-PNG preserves 16-bit samples and expands packed 1-, 2-, and 4-bit samples to 8 bits. Output uses PDF device color spaces. Embedded color profiles and image density metadata are ignored. JPEG scan data is passed through without decoding. This converter does not validate every compressed JPEG coefficient.
+PNG preserves 16-bit samples and expands packed 1-, 2-, and 4-bit samples to 8 bits. Output uses PDF device color spaces. Embedded color profiles and image density metadata are ignored. JPEG metadata is retained by default. Set `RemoveJpegPhotoMetadata = true` to omit EXIF (including GPS), XMP, Photoshop/IPTC, and JPEG comments. The option removes APP1, APP13, and COM segments. Other application segments and visible image content are preserved. JPEG scan data is passed through without decoding. This converter does not validate every compressed JPEG coefficient.
 
 ## Resource limits
 
-`ImagePdfOptions` defaults to 1,000 pages, 64 MiB encoded per image, 32 million pixels per image, and 512 MiB total encoded input. Conversion processes one image at a time. PNG decoding requires memory proportional to its pixel count. Set limits appropriate for your application's memory budget and concurrency. PDF pages support up to 14,400 points per side.
+`ImagePdfOptions` defaults to 1,000 pages, 64 MiB encoded per image, 32 million pixels per image, 256 million pixels per document, and 512 MiB total encoded input. Use `MaxTotalPixels` to tune the document budget. Invalid image data and exceeded input limits raise `InvalidDataException` with the one-based image number. Conversion processes one image at a time. PNG decoding requires memory proportional to its pixel count. Set limits appropriate for your application's memory budget and concurrency. PDF pages support up to 14,400 points per side.

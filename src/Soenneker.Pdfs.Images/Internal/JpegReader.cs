@@ -7,7 +7,7 @@ namespace Soenneker.Pdfs.Images.Internal;
 
 internal static class JpegReader
 {
-    public static PdfImage Read(ReadOnlyMemory<byte> input, int maxPixels, CancellationToken token)
+    public static PdfImage Read(ReadOnlyMemory<byte> input, int maxPixels, double dpi, bool removePhotoMetadata, CancellationToken token)
     {
         ReadOnlySpan<byte> bytes = input.Span;
         if (!bytes.StartsWith((ReadOnlySpan<byte>)[0xff, 0xd8]))
@@ -15,10 +15,13 @@ internal static class JpegReader
 
         int width = 0, height = 0, components = 0, orientation = 1, adobeTransform = -1;
         bool scanned = false;
+        using var filtered = removePhotoMetadata ? new MemoryStream() : null;
+        int retainedStart = 0;
         int pos = 2;
         while (pos < bytes.Length)
         {
             token.ThrowIfCancellationRequested();
+            int markerStart = pos;
             if (bytes[pos++] != 0xff)
                 break;
             while (pos < bytes.Length && bytes[pos] == 0xff)
@@ -32,7 +35,13 @@ internal static class JpegReader
                 string decode = components == 4 && adobeTransform >= 0 ? " /Decode [1 0 1 0 1 0 1 0]" : "";
                 if (adobeTransform == 0 && components > 1)
                     decode += " /DecodeParms << /ColorTransform 0 >>";
-                return new PdfImage(width, height, $"/ColorSpace {color} /BitsPerComponent 8 /Filter /DCTDecode{decode}", input[..pos], Orientation: orientation);
+                ReadOnlyMemory<byte> payload = input[..pos];
+                if (filtered is not null && retainedStart > 0)
+                {
+                    filtered.Write(bytes[retainedStart..pos]);
+                    payload = filtered.GetBuffer().AsMemory(0, (int)filtered.Length);
+                }
+                return new PdfImage(width, height, $"/ColorSpace {color} /BitsPerComponent 8 /Filter /DCTDecode{decode}", payload, Orientation: orientation);
             }
 
             if (bytes.Length - pos < 2)
@@ -43,6 +52,12 @@ internal static class JpegReader
             ReadOnlySpan<byte> segment = bytes.Slice(pos + 2, length - 2);
             pos += length;
 
+            if (filtered is not null && marker is 0xe1 or 0xed or 0xfe)
+            {
+                filtered.Write(bytes[retainedStart..markerStart]);
+                retainedStart = pos;
+            }
+
             if (marker is 0xc0 or 0xc1 or 0xc2)
             {
                 if (width != 0 || segment.Length < 6 || segment[0] != 8)
@@ -52,7 +67,7 @@ internal static class JpegReader
                     throw new InvalidDataException("Unsupported JPEG component layout.");
                 height = BinaryPrimitives.ReadUInt16BigEndian(segment[1..]);
                 width = BinaryPrimitives.ReadUInt16BigEndian(segment[3..]);
-                ImageLimits.CheckDimensions(width, height, maxPixels);
+                ImageLimits.CheckDimensions(width, height, maxPixels, dpi);
             }
             else if (marker == 0xe1 && segment.StartsWith("Exif\0\0"u8))
                 orientation = ReadOrientation(segment[6..]);

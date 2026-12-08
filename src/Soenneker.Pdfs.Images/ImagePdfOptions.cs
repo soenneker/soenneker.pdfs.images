@@ -15,6 +15,13 @@ public sealed record ImagePdfOptions
     /// <summary>Maximum number of pixels per image before decoding.</summary>
     public int MaxPixels { get; init; } = 32_000_000;
 
+    /// <summary>Maximum cumulative width × height across all images. Defaults to 256 million pixels.</summary>
+    public long MaxTotalPixels { get; init; } = 256_000_000;
+
+    /// <summary>Omit JPEG APP1 (EXIF and XMP), APP13 (Photoshop and IPTC), and comment segments.
+    /// Orientation is still applied. Defaults to false to preserve the original JPEG.</summary>
+    public bool RemoveJpegPhotoMetadata { get; init; }
+
     /// <summary>Maximum cumulative encoded input bytes per conversion.</summary>
     public long MaxTotalImageBytes { get; init; } = 512L * 1024 * 1024;
 }

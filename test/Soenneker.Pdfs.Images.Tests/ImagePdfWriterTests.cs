@@ -98,6 +98,37 @@ public sealed class ImagePdfWriterTests
     }
 
     [Test]
+    public async Task PixelBudgetIsCumulativeAndReportsTheFailingPage()
+    {
+        using var first = File.OpenRead(Fixture("rgba.png"));
+        using var second = File.OpenRead(Fixture("rotated.jpg"));
+        using var output = new MemoryStream();
+        var options = new ImagePdfOptions { MaxTotalPixels = 4095 };
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => ImagePdfWriter.WriteAsync([first, second], output, options));
+        Check(error!.Message.Contains("Image 2") && error.Message.Contains("2047"));
+        first.Position = second.Position = 0;
+        output.SetLength(0);
+        await ImagePdfWriter.WriteAsync([first, second], output, options with { MaxTotalPixels = 4096 });
+    }
+
+    [Test]
+    public async Task PhotoMetadataRemovalPreservesOrientationAndScanBytes()
+    {
+        byte[] jpeg = File.ReadAllBytes(Fixture("rotated.jpg"));
+        // Insert APP13 after SOI and a comment after the last progressive scan.
+        byte[] tagged = [.. jpeg[..2], 255, 237, 0, 8, .. "secret"u8, .. jpeg[2..^2],
+                         255, 254, 0, 9, .. "private"u8, .. jpeg[^2..]];
+        using var input = new MemoryStream(tagged);
+        using var output = new MemoryStream();
+        await ImagePdfWriter.WriteAsync(input, output, new ImagePdfOptions { RemoveJpegPhotoMetadata = true, Dpi = 72 });
+        byte[] pdf = output.ToArray();
+        Check(pdf.AsSpan().IndexOf("Exif"u8) < 0 && pdf.AsSpan().IndexOf("secret"u8) < 0 && pdf.AsSpan().IndexOf("private"u8) < 0);
+        Check(pdf.AsSpan().IndexOf("/MediaBox [0 0 32 64]"u8) >= 0);
+        int start = jpeg.AsSpan().IndexOf((ReadOnlySpan<byte>)[255, 218]);
+        Check(start > 0 && pdf.AsSpan().IndexOf(jpeg.AsSpan(start)) >= 0);
+    }
+
+    [Test]
     public async Task SupportsNonSeekableStreams()
     {
         using var compressedImage = new MemoryStream();

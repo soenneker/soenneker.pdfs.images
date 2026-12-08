@@ -29,38 +29,51 @@ public static class ImagePdfWriter
 
         options ??= new ImagePdfOptions();
         if (!double.IsFinite(options.Dpi) || options.Dpi <= 0 || options.MaxPages <= 0 || options.MaxImageBytes <= 0 ||
-            options.MaxPixels <= 0 || options.MaxTotalImageBytes <= 0)
+            options.MaxPixels <= 0 || options.MaxTotalImageBytes <= 0 || options.MaxTotalPixels <= 0)
             throw new ArgumentOutOfRangeException(nameof(options), "Density and resource limits must be positive and finite.");
 
         cancellationToken.ThrowIfCancellationRequested();
         var document = new PdfDocumentWriter(destination);
-        long remaining = options.MaxTotalImageBytes;
+        long remainingBytes = options.MaxTotalImageBytes;
+        long remainingPixels = options.MaxTotalPixels;
         byte[] buffer = ArrayPool<byte>.Shared.Rent(65536);
         try
         {
             foreach (Stream image in images)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                int imageNumber = document.PageCount + 1;
                 if (document.PageCount >= options.MaxPages)
-                    throw new InvalidDataException("Page count exceeds the configured limit.");
+                    throw new InvalidDataException($"Image {imageNumber} exceeds the configured page limit of {options.MaxPages}.");
                 if (image is null || !image.CanRead || ReferenceEquals(image, destination))
-                    throw new ArgumentException("Supply a readable input stream distinct from the destination.", nameof(images));
+                    throw new ArgumentException($"Image {imageNumber} must be a readable stream distinct from the destination.", nameof(images));
 
                 using var encoded = new MemoryStream();
-                long limit = Math.Min(remaining, options.MaxImageBytes);
+                long limit = Math.Min(remainingBytes, options.MaxImageBytes);
                 int count;
                 while ((count = await image.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, limit - encoded.Length + 1)), cancellationToken).ConfigureAwait(false)) > 0)
                 {
                     if (count > limit - encoded.Length)
-                        throw new InvalidDataException("Input exceeds the configured byte limit.");
+                        throw new InvalidDataException($"Image {imageNumber} exceeds the available encoded byte budget ({limit} bytes).");
                     encoded.Write(buffer, 0, count);
                 }
 
-                remaining -= encoded.Length;
+                remainingBytes -= encoded.Length;
                 ReadOnlyMemory<byte> data = encoded.GetBuffer().AsMemory(0, (int)encoded.Length);
-                PdfImage parsed = data.Span.StartsWith(PngDecoder.Signature)
-                    ? PngDecoder.Read(data, options.MaxPixels, cancellationToken)
-                    : JpegReader.Read(data, options.MaxPixels, cancellationToken);
+                int pixelLimit = (int)Math.Min(remainingPixels, options.MaxPixels);
+                PdfImage parsed;
+                try
+                {
+                    parsed = data.Span.StartsWith(PngDecoder.Signature)
+                        ? PngDecoder.Read(data, pixelLimit, options.Dpi, cancellationToken)
+                        : JpegReader.Read(data, pixelLimit, options.Dpi, options.RemoveJpegPhotoMetadata, cancellationToken);
+                }
+                catch (InvalidDataException ex)
+                {
+                    throw new InvalidDataException($"Image {imageNumber}: {ex.Message}", ex);
+                }
+
+                remainingPixels -= (long)parsed.Width * parsed.Height;
                 await document.AddPage(parsed, options.Dpi, cancellationToken).ConfigureAwait(false);
             }
 

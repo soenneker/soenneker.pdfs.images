@@ -43,5 +43,11 @@ jobs:
       - name: Test
         run: dotnet test --project test/Soenneker.Pdfs.Images.Tests/Soenneker.Pdfs.Images.Tests.csproj --configuration Release --no-build --no-restore --verbosity minimal
 
+      - name: Verify PDF rendering
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends poppler-utils python3-pil
+          /usr/bin/python3 test/rendering/verify.py
+
       - name: Pack
         run: dotnet pack src/Soenneker.Pdfs.Images/Soenneker.Pdfs.Images.csproj --configuration Release --no-build --no-restore --output . --verbosity minimal

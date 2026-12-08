@@ -21,8 +21,6 @@ internal sealed class PdfDocumentWriter(Stream output)
     {
         double w = image.Width * 72d / dpi;
         double h = image.Height * 72d / dpi;
-        if (w < 0.000001 || h < 0.000001 || w > 14400 || h > 14400)
-            throw new InvalidDataException("Page dimensions exceed the supported PDF range. Adjust the DPI.");
 
         if (PageCount == 0)
             await Write("%PDF-1.7\n%âãÏÓ\n", token).ConfigureAwait(false);

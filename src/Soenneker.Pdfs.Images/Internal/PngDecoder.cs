@@ -14,10 +14,10 @@ internal sealed class PngDecoder
     private bool _interlaced;
     private byte[]? _palette, _transparency;
 
-    public static PdfImage Read(ReadOnlyMemory<byte> data, int maxPixels, CancellationToken token) =>
-        new PngDecoder().Parse(data.Span[8..], maxPixels, token);
+    public static PdfImage Read(ReadOnlyMemory<byte> data, int maxPixels, double dpi, CancellationToken token) =>
+        new PngDecoder().Parse(data.Span[8..], maxPixels, dpi, token);
 
-    private PdfImage Parse(ReadOnlySpan<byte> chunks, int maxPixels, CancellationToken token)
+    private PdfImage Parse(ReadOnlySpan<byte> chunks, int maxPixels, double dpi, CancellationToken token)
     {
         using var compressed = new MemoryStream();
         bool sawData = false, dataEnded = false;
@@ -42,7 +42,7 @@ internal sealed class PngDecoder
                     throw new InvalidDataException("Invalid PNG header.");
                 _width = BinaryPrimitives.ReadInt32BigEndian(chunk);
                 _height = BinaryPrimitives.ReadInt32BigEndian(chunk[4..]);
-                ImageLimits.CheckDimensions(_width, _height, maxPixels);
+                ImageLimits.CheckDimensions(_width, _height, maxPixels, dpi);
                 _depth = chunk[8];
                 _type = chunk[9];
                 _channels = _type switch { 0 or 3 => 1, 2 => 3, 4 => 2, 6 => 4, _ => 0 };
