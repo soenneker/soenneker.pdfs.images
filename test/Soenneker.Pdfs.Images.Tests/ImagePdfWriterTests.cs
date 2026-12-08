@@ -68,7 +68,8 @@ public sealed class ImagePdfWriterTests
         await ImagePdfWriter.WriteAsync([indexed, gray], output);
         byte[][] images = InflateImages(output.ToArray());
         Check(images[0].Distinct().Order().SequenceEqual((byte[])[0,85,170,255]));
-        Check(images[2].AsSpan().SequenceEqual((ReadOnlySpan<byte>)[0,0,64,0,128,0,255,255]));
+        Check(output.ToArray().AsSpan().IndexOf("/Predictor 15 /Columns 4 /Colors 1 /BitsPerComponent 16"u8) >= 0);
+        Check(images[2].AsSpan().SequenceEqual((ReadOnlySpan<byte>)[0,0,0,64,0,128,0,255,255]));
     }
 
     [Test]
@@ -180,6 +181,38 @@ public sealed class ImagePdfWriterTests
             File.Delete(target);
             Directory.Delete(directory);
         }
+    }
+
+    [Test]
+    public async Task InterlacedRowsRetainSixteenBitColorAndAlpha()
+    {
+        using var input = File.OpenRead(Fixture("odd-adam7.png"));
+        using var output = new MemoryStream();
+        await ImagePdfWriter.WriteAsync(input, output);
+        byte[][] planes = InflateImages(output.ToArray());
+        for (int y = 0; y < 3; y++)
+        for (int x = 0; x < 5; x++)
+        {
+            int pixel = y * 5 + x;
+            Check(Sample(planes[0], pixel) == 65535 - 6000 * x - 877 * y);
+            Check(Sample(planes[1], pixel * 3) == x * 12103);
+            Check(Sample(planes[1], pixel * 3 + 1) == y * 20001);
+            Check(Sample(planes[1], pixel * 3 + 2) == 337 * x + 514 * y);
+        }
+
+        static int Sample(byte[] data, int index) => System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(index * 2));
+    }
+
+    [Test]
+    public async Task BorrowedInputRespectsSegmentOriginAndPosition()
+    {
+        byte[] jpeg = File.ReadAllBytes(Fixture("rotated.jpg"));
+        byte[] padded = [1, 2, 3, .. jpeg, 4];
+        using var input = new MemoryStream(padded, 1, jpeg.Length + 2, false, true) { Position = 2 };
+        using var output = new MemoryStream();
+        await ImagePdfWriter.WriteAsync(input, output, new ImagePdfOptions { MaxImageBytes = jpeg.Length });
+        Check(input.Position == input.Length && output.ToArray().AsSpan().IndexOf(jpeg) >= 0);
+        Check(padded.AsSpan(3, jpeg.Length).SequenceEqual(jpeg));
     }
 
     private static byte[][] InflateImages(byte[] pdf)

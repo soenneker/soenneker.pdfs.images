@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Buffers;
 using System.IO;
 using System.Threading;
 
@@ -15,7 +16,9 @@ internal static class JpegReader
 
         int width = 0, height = 0, components = 0, orientation = 1, adobeTransform = -1;
         bool scanned = false;
-        using var filtered = removePhotoMetadata ? new MemoryStream() : null;
+        // The usual contiguous metadata block needs only two slices of the input.
+        MemoryStream? filtered = null;
+        int prefixLength = 0;
         int retainedStart = 0;
         int pos = 2;
         while (pos < bytes.Length)
@@ -36,12 +39,18 @@ internal static class JpegReader
                 if (adobeTransform == 0 && components > 1)
                     decode += " /DecodeParms << /ColorTransform 0 >>";
                 ReadOnlyMemory<byte> payload = input[..pos];
-                if (filtered is not null && retainedStart > 0)
+                ReadOnlyMemory<byte> prefix = default;
+                if (filtered is not null)
                 {
                     filtered.Write(bytes[retainedStart..pos]);
                     payload = filtered.GetBuffer().AsMemory(0, (int)filtered.Length);
                 }
-                return new PdfImage(width, height, $"/ColorSpace {color} /BitsPerComponent 8 /Filter /DCTDecode{decode}", payload, Orientation: orientation);
+                else if (retainedStart > 0)
+                {
+                    prefix = input[..prefixLength];
+                    payload = input[retainedStart..pos];
+                }
+                return new PdfImage(width, height, $"/ColorSpace {color} /BitsPerComponent 8 /Filter /DCTDecode{decode}", new ReadOnlySequence<byte>(payload), Orientation: orientation, Prefix: prefix);
             }
 
             if (bytes.Length - pos < 2)
@@ -52,9 +61,19 @@ internal static class JpegReader
             ReadOnlySpan<byte> segment = bytes.Slice(pos + 2, length - 2);
             pos += length;
 
-            if (filtered is not null && marker is 0xe1 or 0xed or 0xfe)
+            if (removePhotoMetadata && marker is 0xe1 or 0xed or 0xfe)
             {
-                filtered.Write(bytes[retainedStart..markerStart]);
+                if (retainedStart == 0)
+                    prefixLength = markerStart;
+                else if (markerStart > retainedStart)
+                {
+                    if (filtered is null)
+                    {
+                        filtered = new MemoryStream();
+                        filtered.Write(bytes[..prefixLength]);
+                    }
+                    filtered.Write(bytes[retainedStart..markerStart]);
+                }
                 retainedStart = pos;
             }
 
