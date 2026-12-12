@@ -10,7 +10,7 @@
 
     <ItemGroup>
         <None Update="Fixtures/*" CopyToOutputDirectory="PreserveNewest" />
-        <PackageReference Include="TUnit" Version="1.91.0" />
+        <PackageReference Include="TUnit" Version="1.92.1" />
     </ItemGroup>
 
     <ItemGroup>
