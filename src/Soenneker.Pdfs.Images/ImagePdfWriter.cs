@@ -46,15 +46,16 @@ public static class ImagePdfWriter
             if (image is null || !image.CanRead || ReferenceEquals(image, destination))
                 throw new ArgumentException($"Image {imageNumber} must be a readable stream distinct from the destination.", nameof(images));
 
+            using var buffers = new PageBuffers();
             long limit = Math.Min(remainingBytes, options.MaxImageBytes);
-            ReadOnlyMemory<byte> data = await ReadInput(image, limit, imageNumber, cancellationToken).ConfigureAwait(false);
+            ReadOnlyMemory<byte> data = await ReadInput(image, buffers, limit, imageNumber, cancellationToken).ConfigureAwait(false);
             remainingBytes -= data.Length;
             int pixelLimit = (int)Math.Min(remainingPixels, options.MaxPixels);
             PdfImage parsed;
             try
             {
                 parsed = data.Span.StartsWith(PngDecoder.Signature)
-                    ? PngDecoder.Read(data, pixelLimit, options.Dpi, cancellationToken)
+                    ? PngDecoder.Read(data, buffers, pixelLimit, options.Dpi, cancellationToken)
                     : JpegReader.Read(data, pixelLimit, options.Dpi, options.RemoveJpegPhotoMetadata, cancellationToken);
             }
             catch (InvalidDataException ex)
@@ -71,7 +72,7 @@ public static class ImagePdfWriter
         await document.Finish(cancellationToken).ConfigureAwait(false);
     }
 
-    private static async ValueTask<ReadOnlyMemory<byte>> ReadInput(Stream image, long limit, int imageNumber, CancellationToken token)
+    private static async ValueTask<ReadOnlyMemory<byte>> ReadInput(Stream image, PageBuffers buffers, long limit, int imageNumber, CancellationToken token)
     {
         // An exact MemoryStream exposes its backing storage without bypassing subclass read overrides.
         if (image.GetType() == typeof(MemoryStream) && ((MemoryStream)image).TryGetBuffer(out var segment))
@@ -92,16 +93,16 @@ public static class ImagePdfWriter
             long remaining = Math.Max(0, image.Length - image.Position);
             if (remaining > limit)
                 throw ByteLimit(imageNumber, limit);
-            byte[] bytes = GC.AllocateUninitializedArray<byte>((int)remaining);
+            Memory<byte> bytes = buffers.RentInput((int)remaining);
             int count = await image.ReadAtLeastAsync(bytes, bytes.Length, false, token).ConfigureAwait(false);
             if (count != bytes.Length || image.GetType() == typeof(MemoryStream))
-                return bytes.AsMemory(0, count);
-            return await ReadBuffered(image, bytes, limit, imageNumber, token).ConfigureAwait(false);
+                return bytes[..count];
+            return await ReadBuffered(image, buffers, bytes, limit, imageNumber, token).ConfigureAwait(false);
         }
-        return await ReadBuffered(image, ReadOnlyMemory<byte>.Empty, limit, imageNumber, token).ConfigureAwait(false);
+        return await ReadBuffered(image, buffers, ReadOnlyMemory<byte>.Empty, limit, imageNumber, token).ConfigureAwait(false);
     }
 
-    private static async ValueTask<ReadOnlyMemory<byte>> ReadBuffered(Stream image, ReadOnlyMemory<byte> prefix, long limit,
+    private static async ValueTask<ReadOnlyMemory<byte>> ReadBuffered(Stream image, PageBuffers buffers, ReadOnlyMemory<byte> prefix, long limit,
         int imageNumber, CancellationToken token)
     {
         const int blockSize = 65536;
@@ -121,18 +122,18 @@ public static class ImagePdfWriter
                 {
                     if (length == prefix.Length)
                         return prefix;
-                    byte[] data = GC.AllocateUninitializedArray<byte>(length);
-                    prefix.Span.CopyTo(data);
+                    Memory<byte> data = buffers.RentInput(length);
+                    prefix.Span.CopyTo(data.Span);
                     int offset = prefix.Length;
                     if (fullBlocks is not null)
                     {
                         foreach (byte[] full in fullBlocks)
                         {
-                            full.AsSpan(0, blockSize).CopyTo(data.AsSpan(offset));
+                            full.AsSpan(0, blockSize).CopyTo(data.Span[offset..]);
                             offset += blockSize;
                         }
                     }
-                    block.AsSpan(0, count).CopyTo(data.AsSpan(offset));
+                    block.AsSpan(0, count).CopyTo(data.Span[offset..]);
                     return data;
                 }
                 byte[] next = ArrayPool<byte>.Shared.Rent(blockSize);

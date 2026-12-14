@@ -6,19 +6,20 @@ using System.IO.Compression;
 using System.Threading;
 using System.Runtime.InteropServices;
 using System.Numerics;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace Soenneker.Pdfs.Images.Internal;
 
-internal sealed class PngDecoder
+internal sealed class PngDecoder(PageBuffers buffers)
 {
     internal static ReadOnlySpan<byte> Signature => [137, 80, 78, 71, 13, 10, 26, 10];
-    private static readonly uint[] CrcTable = BuildCrcTable();
     private int _width, _height, _depth, _type, _channels;
     private bool _interlaced;
     private byte[]? _palette, _transparency;
 
-    public static PdfImage Read(ReadOnlyMemory<byte> data, int maxPixels, double dpi, CancellationToken token) =>
-        new PngDecoder().Parse(data[8..], maxPixels, dpi, token);
+    public static PdfImage Read(ReadOnlyMemory<byte> data, PageBuffers buffers, int maxPixels, double dpi, CancellationToken token) =>
+        new PngDecoder(buffers).Parse(data[8..], maxPixels, dpi, token);
 
     private PdfImage Parse(ReadOnlyMemory<byte> data, int maxPixels, double dpi, CancellationToken token)
     {
@@ -33,7 +34,7 @@ internal sealed class PngDecoder
                 throw new InvalidDataException("Invalid PNG chunk length.");
             ReadOnlySpan<byte> name = chunks.Slice(4, 4);
             ReadOnlySpan<byte> chunk = chunks.Slice(8, length);
-            if (Crc32(chunks.Slice(4, length + 4)) != BinaryPrimitives.ReadUInt32BigEndian(chunks[(8 + length)..]))
+            if (System.IO.Hashing.Crc32.HashToUInt32(chunks.Slice(4, length + 4)) != BinaryPrimitives.ReadUInt32BigEndian(chunks[(8 + length)..]))
                 throw new InvalidDataException("Invalid PNG chunk checksum.");
             chunks = chunks[(length + 12)..];
 
@@ -103,14 +104,15 @@ internal sealed class PngDecoder
         throw new InvalidDataException("Missing PNG end chunk.");
     }
 
-    private static byte[] JoinDataChunks(ReadOnlySpan<byte> chunks, int length)
+    private ReadOnlyMemory<byte> JoinDataChunks(ReadOnlySpan<byte> chunks, int length)
     {
-        byte[] result = GC.AllocateUninitializedArray<byte>(length);
+        // Chunk validation is complete. Compact IDAT payloads toward the beginning of private input.
+        Memory<byte> result = buffers.Input.IsEmpty ? buffers.Rent(length).AsMemory(0, length) : buffers.Input[..length];
         int offset = 0;
         while (offset < length)
         {
             int count = BinaryPrimitives.ReadInt32BigEndian(chunks);
-            chunks.Slice(8, count).CopyTo(result.AsSpan(offset));
+            chunks.Slice(8, count).CopyTo(result.Span[offset..]);
             offset += count;
             chunks = chunks[(count + 12)..];
         }
@@ -122,7 +124,7 @@ internal sealed class PngDecoder
         // PDF's PNG predictor accepts the original filtered scanlines. Validate before embedding.
         using var inflater = PngPass.Open(compressed);
         int length = checked(1 + _width * _channels * (_depth / 8));
-        byte[] row = GC.AllocateUninitializedArray<byte>(length);
+        Span<byte> row = buffers.Rent(length).AsSpan(0, length);
         uint a = 1, b = 0;
         for (int y = 0; y < _height; y++)
         {
@@ -150,10 +152,11 @@ internal sealed class PngDecoder
         int components = _type is 0 or 4 ? 1 : 3;
         int sampleBytes = _depth == 16 ? 2 : 1;
         int pixelBytes = components * sampleBytes;
-        byte[] color = new byte[checked(_width * pixelBytes)];
-        byte[]? alpha = _type is 4 or 6 || _transparency is not null ? new byte[checked(_width * sampleBytes)] : null;
-        using var colorOutput = new CompressedImageStream();
-        using var alphaOutput = alpha is null ? null : new CompressedImageStream();
+        int colorLength = checked(_width * pixelBytes);
+        byte[] color = buffers.Rent(colorLength);
+        byte[]? alpha = _type is 4 or 6 || _transparency is not null ? buffers.Rent(checked(_width * sampleBytes)) : null;
+        using var colorOutput = new CompressedImageStream(buffers);
+        using var alphaOutput = alpha is null ? null : new CompressedImageStream(buffers);
         using var colorEncoder = new ZLibStream(colorOutput, CompressionLevel.Fastest, true);
         using var alphaEncoder = alphaOutput is null ? null : new ZLibStream(alphaOutput, CompressionLevel.Fastest, true);
         ReadOnlySpan<(int X, int Y, int Dx, int Dy)> layout = _interlaced
@@ -171,7 +174,7 @@ internal sealed class PngDecoder
                 if (x >= _width || y >= _height) continue;
                 int columns = 1 + (_width - x - 1) / dx;
                 int rows = 1 + (_height - y - 1) / dy;
-                var pass = new PngPass(compressed, x, y, dx, dy, columns, rows, _channels * _depth);
+                var pass = new PngPass(buffers, compressed, x, y, dx, dy, columns, rows, _channels * _depth);
                 passes[count++] = pass;
                 pass.SkipPrefix(offset, scratch, token);
                 offset += pass.Length;
@@ -186,8 +189,8 @@ internal sealed class PngDecoder
                     if (y >= pass.Y && (y - pass.Y) % pass.Dy == 0)
                         CopyRow(pass.ReadRow(stride), color, alpha, pass.X, pass.Dx, components, sampleBytes);
                 }
-                colorEncoder.Write(color);
-                alphaEncoder?.Write(alpha!);
+                colorEncoder.Write(color.AsSpan(0, colorLength));
+                alphaEncoder?.Write(alpha.AsSpan(0, _width * sampleBytes));
             }
             passes[count - 1].CheckEnd();
 
@@ -215,7 +218,7 @@ internal sealed class PngDecoder
             colorOutput.Written, alphaOutput?.Written ?? default, AlphaBits: sampleBytes * 8);
     }
 
-    private void CopyRow(byte[] row, byte[] color, byte[]? alpha, int x, int dx, int components, int sampleBytes)
+    private void CopyRow(ReadOnlySpan<byte> row, byte[] color, byte[]? alpha, int x, int dx, int components, int sampleBytes)
     {
         int pixelBytes = components * sampleBytes;
         if (_type is 4 or 6)
@@ -230,7 +233,7 @@ internal sealed class PngDecoder
         }
         if (dx == 1 && _depth >= 8 && _type != 3 && alpha is null)
         {
-            row.CopyTo(color, 0);
+            row.CopyTo(color);
             return;
         }
 
@@ -266,10 +269,10 @@ internal sealed class PngDecoder
         }
     }
 
-    private int ReadSample(byte[] row, int sample)
+    private int ReadSample(ReadOnlySpan<byte> row, int sample)
     {
         if (_depth == 8) return row[sample];
-        if (_depth == 16) return BinaryPrimitives.ReadUInt16BigEndian(row.AsSpan(sample * 2));
+        if (_depth == 16) return BinaryPrimitives.ReadUInt16BigEndian(row[(sample * 2)..]);
         int perByte = 8 / _depth;
         return (row[sample / perByte] >> (8 - _depth * (1 + sample % perByte))) & ((1 << _depth) - 1);
     }
@@ -305,7 +308,7 @@ internal sealed class PngDecoder
             alpha[index] = (byte)(opacity * 255 / max);
     }
 
-    internal static void Unfilter(byte[] row, byte[] prior, int stride, int filter)
+    internal static void Unfilter(Span<byte> row, ReadOnlySpan<byte> prior, int stride, int filter)
     {
         if (filter == 0) return;
         if (filter == 1)
@@ -320,7 +323,7 @@ internal sealed class PngDecoder
             if (Vector.IsHardwareAccelerated)
             {
                 for (; i <= row.Length - Vector<byte>.Count; i += Vector<byte>.Count)
-                    (new Vector<byte>(row, i) + new Vector<byte>(prior, i)).CopyTo(row, i);
+                    (new Vector<byte>(row[i..]) + new Vector<byte>(prior[i..])).CopyTo(row[i..]);
             }
             for (; i < row.Length; i++)
                 row[i] = unchecked((byte)(row[i] + prior[i]));
@@ -349,7 +352,30 @@ internal sealed class PngDecoder
         while (!bytes.IsEmpty)
         {
             int count = Math.Min(5552, bytes.Length);
-            foreach (byte value in bytes[..count])
+            ReadOnlySpan<byte> chunk = bytes[..count];
+            if (Avx2.IsSupported && chunk.Length >= 32)
+            {
+                // Each byte contributes once to A and once per remaining position to B.
+                // Adjacent weighted pairs fit in signed 16 bits even for 255 * (32 + 31).
+                Vector256<sbyte> weights = Vector256.Create(
+                    (sbyte)32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+                    16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1);
+                var sums = Vector256<int>.Zero;
+                var weighted = Vector256<int>.Zero;
+                b += a * (uint)(count & ~31);
+                while (chunk.Length >= 32)
+                {
+                    Vector256<byte> block = Vector256.LoadUnsafe(ref MemoryMarshal.GetReference(chunk));
+                    weighted += sums << 5;
+                    weighted += Avx2.MultiplyAddAdjacent(Avx2.MultiplyAddAdjacent(block, weights), Vector256.Create((short)1));
+                    sums += Avx2.SumAbsoluteDifferences(block, Vector256<byte>.Zero).AsInt32();
+                    chunk = chunk[32..];
+                }
+                a += (uint)Vector256.Sum(sums);
+                b += (uint)Vector256.Sum(weighted);
+            }
+
+            foreach (byte value in chunk)
             {
                 a += value;
                 b += a;
@@ -358,40 +384,5 @@ internal sealed class PngDecoder
             b %= 65521;
             bytes = bytes[count..];
         }
-    }
-
-    private static uint Crc32(ReadOnlySpan<byte> data)
-    {
-        uint crc = uint.MaxValue;
-        // Slicing-by-eight tables advance each input byte by its distance from the end of the block.
-        while (data.Length >= 8)
-        {
-            uint low = BinaryPrimitives.ReadUInt32LittleEndian(data) ^ crc;
-            crc = CrcTable[1792 + (byte)low] ^ CrcTable[1536 + (byte)(low >> 8)] ^
-                  CrcTable[1280 + (byte)(low >> 16)] ^ CrcTable[1024 + (low >> 24)] ^
-                  CrcTable[768 + data[4]] ^ CrcTable[512 + data[5]] ^ CrcTable[256 + data[6]] ^ CrcTable[data[7]];
-            data = data[8..];
-        }
-        foreach (byte value in data)
-            crc = CrcTable[(byte)(crc ^ value)] ^ (crc >> 8);
-        return ~crc;
-    }
-
-    private static uint[] BuildCrcTable()
-    {
-        var table = new uint[8 * 256];
-        for (uint i = 0; i < 256; i++)
-        {
-            uint crc = i;
-            for (int bit = 0; bit < 8; bit++)
-                crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0xedb88320u : 0u);
-            table[i] = crc;
-        }
-        for (int i = 256; i < table.Length; i++)
-        {
-            uint previous = table[i - 256];
-            table[i] = table[(byte)previous] ^ (previous >> 8);
-        }
-        return table;
     }
 }

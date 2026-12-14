@@ -10,8 +10,8 @@ namespace Soenneker.Pdfs.Images.Internal;
 internal sealed class PngPass : IDisposable
 {
     private readonly ZLibStream _inflater;
-    private byte[] _current;
-    private byte[] _previous;
+    private Memory<byte> _current;
+    private Memory<byte> _previous;
     public int X { get; }
     public int Y { get; }
     public int Dx { get; }
@@ -20,7 +20,7 @@ internal sealed class PngPass : IDisposable
     public uint A = 1;
     public uint B;
 
-    public PngPass(ReadOnlyMemory<byte> compressed, int x, int y, int dx, int dy, int columns, int rows, int bitsPerPixel)
+    public PngPass(PageBuffers buffers, ReadOnlyMemory<byte> compressed, int x, int y, int dx, int dy, int columns, int rows, int bitsPerPixel)
     {
         X = x;
         Y = y;
@@ -28,8 +28,9 @@ internal sealed class PngPass : IDisposable
         Dy = dy;
         int rowBytes = checked((int)(((long)columns * bitsPerPixel + 7) / 8));
         Length = ((long)rowBytes + 1) * rows;
-        _current = new byte[rowBytes];
-        _previous = new byte[rowBytes];
+        _current = buffers.Rent(rowBytes).AsMemory(0, rowBytes);
+        _previous = buffers.Rent(rowBytes).AsMemory(0, rowBytes);
+        _current.Span.Clear(); // Becomes the prior row on the first swap.
         _inflater = Open(compressed);
     }
 
@@ -51,18 +52,18 @@ internal sealed class PngPass : IDisposable
         }
     }
 
-    public byte[] ReadRow(int stride)
+    public ReadOnlySpan<byte> ReadRow(int stride)
     {
         (_current, _previous) = (_previous, _current);
         int filter = _inflater.ReadByte();
         if (filter is < 0 or > 4)
             throw new InvalidDataException("Invalid or missing PNG row filter.");
-        ReadExactly(_current);
+        ReadExactly(_current.Span);
         A = (A + (uint)filter) % 65521;
         B = (B + A) % 65521;
-        PngDecoder.UpdateAdler(_current, ref A, ref B);
-        PngDecoder.Unfilter(_current, _previous, stride, filter);
-        return _current;
+        PngDecoder.UpdateAdler(_current.Span, ref A, ref B);
+        PngDecoder.Unfilter(_current.Span, _previous.Span, stride, filter);
+        return _current.Span;
     }
 
     public void CheckEnd()

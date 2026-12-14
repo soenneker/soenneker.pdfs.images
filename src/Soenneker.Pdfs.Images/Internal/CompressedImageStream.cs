@@ -5,7 +5,7 @@ using System.IO;
 namespace Soenneker.Pdfs.Images.Internal;
 
 /// <summary>Collects zlib output without reallocating previously written bytes.</summary>
-internal sealed class CompressedImageStream : Stream
+internal sealed class CompressedImageStream(PageBuffers buffers) : Stream
 {
     private const int MaxBlockSize = 65536;
     private CompressedBlock? _first;
@@ -21,11 +21,11 @@ internal sealed class CompressedImageStream : Stream
         while (!source.IsEmpty)
         {
             if (_last is null)
-                _first = _last = new CompressedBlock(Math.Clamp(source.Length, 256, MaxBlockSize));
+                _first = _last = new CompressedBlock(buffers, Math.Clamp(source.Length, 256, MaxBlockSize));
             else if (_used == _last.Bytes.Length)
             {
                 int capacity = Math.Clamp(source.Length, Math.Min(MaxBlockSize, 2 * _used), MaxBlockSize);
-                _last = _last.Append(capacity);
+                _last = _last.Append(buffers, capacity);
                 _used = 0;
             }
             int count = Math.Min(source.Length, _last.Bytes.Length - _used);
