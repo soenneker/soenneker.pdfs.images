@@ -15,6 +15,29 @@ public sealed class ImagePdfWriterTests
     private static string Fixture(string name) => Path.Combine(AppContext.BaseDirectory, "Fixtures", name);
 
     [Test]
+    public async Task ReusedInputMatchesBorrowedPagesOfDifferentLengths()
+    {
+        byte[] jpeg = File.ReadAllBytes(Fixture("rotated.jpg"));
+        byte[] png = File.ReadAllBytes(Fixture("rgba.png"));
+        byte[] original = (byte[])jpeg.Clone();
+        using var first = new MemoryStream(jpeg);
+        using var second = new MemoryStream(png);
+        using var third = new MemoryStream(jpeg, 0, jpeg.Length, false, true);
+        using var fourth = new MemoryStream(png);
+        using var output = new MemoryStream();
+        await ImagePdfWriter.WriteAsync([first, second, third, fourth], output);
+
+        using var a = new MemoryStream(jpeg, 0, jpeg.Length, false, true);
+        using var b = new MemoryStream(png, 0, png.Length, false, true);
+        using var c = new MemoryStream(jpeg, 0, jpeg.Length, false, true);
+        using var e = new MemoryStream(png, 0, png.Length, false, true);
+        using var expected = new MemoryStream();
+        await ImagePdfWriter.WriteAsync([a, b, c, e], expected);
+        Check(jpeg.AsSpan().SequenceEqual(original));
+        Check(output.ToArray().AsSpan().SequenceEqual(expected.ToArray()));
+    }
+
+    [Test]
     public async Task MixedPagesPreserveJpegBytesOrientationAndOffsets()
     {
         byte[] jpeg = File.ReadAllBytes(Fixture("rotated.jpg"));

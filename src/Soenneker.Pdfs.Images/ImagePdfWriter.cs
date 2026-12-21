@@ -39,6 +39,7 @@ public static class ImagePdfWriter
         long remainingBytes = options.MaxTotalImageBytes;
         long remainingPixels = options.MaxTotalPixels;
 
+        byte[]? pageBuffer = null;
         foreach (Stream image in images)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -49,7 +50,7 @@ public static class ImagePdfWriter
                 throw new ArgumentException($"Image {imageNumber} must be a readable stream distinct from the destination.", nameof(images));
 
             long limit = Math.Min(remainingBytes, options.MaxImageBytes);
-            ReadOnlyMemory<byte> data = await ReadInput(image, limit, imageNumber, cancellationToken).ConfigureAwait(false);
+            ReadOnlyMemory<byte> data = await ReadInput(image, limit, imageNumber, cancellationToken, ref pageBuffer).ConfigureAwait(false);
             remainingBytes -= data.Length;
             int pixelLimit = (int)Math.Min(remainingPixels, options.MaxPixels);
             PdfImage parsed;
@@ -73,7 +74,7 @@ public static class ImagePdfWriter
         await document.Finish(cancellationToken).ConfigureAwait(false);
     }
 
-    private static async ValueTask<ReadOnlyMemory<byte>> ReadInput(Stream image, long limit, int imageNumber, CancellationToken token)
+    private static ValueTask<ReadOnlyMemory<byte>> ReadInput(Stream image, long limit, int imageNumber, CancellationToken token, ref byte[]? pageBuffer)
     {
         // An exact MemoryStream exposes its backing storage without bypassing subclass read overrides.
         if (image.GetType() == typeof(MemoryStream) && ((MemoryStream)image).TryGetBuffer(out var segment))
@@ -82,10 +83,10 @@ public static class ImagePdfWriter
             if (remaining > limit)
                 throw ByteLimit(imageNumber, limit);
             if (remaining <= 0)
-                return ReadOnlyMemory<byte>.Empty;
+                return new ValueTask<ReadOnlyMemory<byte>>(ReadOnlyMemory<byte>.Empty);
             var data = segment.AsMemory((int)image.Position, (int)remaining);
             image.Position = image.Length;
-            return data;
+            return new ValueTask<ReadOnlyMemory<byte>>(data);
         }
 
         // Size ordinary file and memory inputs once. File contents can change while being read.
@@ -94,13 +95,27 @@ public static class ImagePdfWriter
             long remaining = Math.Max(0, image.Length - image.Position);
             if (remaining > limit)
                 throw ByteLimit(imageNumber, limit);
-            byte[] bytes = GC.AllocateUninitializedArray<byte>((int)remaining);
-            int count = await image.ReadAtLeastAsync(bytes, bytes.Length, false, token).ConfigureAwait(false);
-            if (count != bytes.Length || image.GetType() == typeof(MemoryStream))
-                return bytes.AsMemory(0, count);
-            return await ReadBuffered(image, bytes, limit, imageNumber, token).ConfigureAwait(false);
+            // AddPage finishes consuming one page before the next read. Never reuse caller-owned storage.
+            int length = (int)remaining;
+            if (length > 32 * 1024 * 1024)
+                pageBuffer = null;
+            byte[] bytes = pageBuffer is not null && pageBuffer.Length >= length
+                ? pageBuffer
+                : GC.AllocateUninitializedArray<byte>(length);
+            if (length <= 32 * 1024 * 1024)
+                pageBuffer = bytes;
+
+            return ReadSized(image, bytes.AsMemory(0, length), limit, imageNumber, token);
         }
-        return await ReadBuffered(image, ReadOnlyMemory<byte>.Empty, limit, imageNumber, token).ConfigureAwait(false);
+        return ReadBuffered(image, ReadOnlyMemory<byte>.Empty, limit, imageNumber, token);
+    }
+
+    private static async ValueTask<ReadOnlyMemory<byte>> ReadSized(Stream image, Memory<byte> bytes, long limit, int imageNumber, CancellationToken token)
+    {
+        int count = await image.ReadAtLeastAsync(bytes, bytes.Length, false, token).ConfigureAwait(false);
+        if (count != bytes.Length || image.GetType() == typeof(MemoryStream))
+            return bytes[..count];
+        return await ReadBuffered(image, bytes, limit, imageNumber, token).ConfigureAwait(false);
     }
 
     private static async ValueTask<ReadOnlyMemory<byte>> ReadBuffered(Stream image, ReadOnlyMemory<byte> prefix, long limit,
