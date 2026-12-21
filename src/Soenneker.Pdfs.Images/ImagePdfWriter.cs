@@ -11,6 +11,8 @@ namespace Soenneker.Pdfs.Images;
 /// <summary>Creates image-sized PDF pages from JPEG and PNG streams.</summary>
 public static class ImagePdfWriter
 {
+    private static readonly ImagePdfOptions DefaultOptions = new();
+
     /// <summary>Writes a single image as a PDF. Input and output ownership and failure behavior match the multi-image overload.</summary>
     public static Task WriteAsync(Stream image, Stream destination, ImagePdfOptions? options = null, CancellationToken cancellationToken = default)
     {
@@ -27,7 +29,7 @@ public static class ImagePdfWriter
         if (!destination.CanWrite || (destination.CanSeek && (destination.Position != 0 || destination.Length != 0)))
             throw new ArgumentException("Supply an empty writable destination.", nameof(destination));
 
-        options ??= new ImagePdfOptions();
+        options ??= DefaultOptions;
         if (!double.IsFinite(options.Dpi) || options.Dpi <= 0 || options.MaxPages <= 0 || options.MaxImageBytes <= 0 ||
             options.MaxPixels <= 0 || options.MaxTotalImageBytes <= 0 || options.MaxTotalPixels <= 0)
             throw new ArgumentOutOfRangeException(nameof(options), "Density and resource limits must be positive and finite.");

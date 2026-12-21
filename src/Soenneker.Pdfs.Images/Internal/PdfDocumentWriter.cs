@@ -4,6 +4,7 @@ using System.Buffers;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.Unicode;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -53,7 +54,10 @@ internal sealed class PdfDocumentWriter(Stream output) : IDisposable
             _ => $"{width} 0 0 {height} 0 0"
         };
         int contentsId = _offsets.Count;
-        await StreamObject("", new ReadOnlySequence<byte>(Encoding.ASCII.GetBytes($"q\n{matrix} cm\n/Im0 Do\nQ\n")), token).ConfigureAwait(false);
+        await StartObject(contentsId, token).ConfigureAwait(false);
+        const string suffix = " cm\n/Im0 Do\nQ\n";
+        int length = 2 + matrix.Length + suffix.Length;
+        await Write($"<<  /Length {length} >>\nstream\nq\n{matrix}{suffix}\nendstream\nendobj\n", token).ConfigureAwait(false);
         if (image.Orientation >= 5)
             (width, height) = (height, width);
         int pageId = _offsets.Count;
@@ -84,18 +88,30 @@ internal sealed class PdfDocumentWriter(Stream output) : IDisposable
         await StartObject(2, token).ConfigureAwait(false);
         await Write($"<< /Type /Pages /Count {PageCount} /Kids [", token).ConfigureAwait(false);
         foreach (int id in _pages)
-            await Write($"{id} 0 R ", token).ConfigureAwait(false);
+        {
+            if (_buffer.Length - _buffered < 16)
+                await Flush(token).ConfigureAwait(false);
+            if (!Utf8.TryWrite(_buffer.AsSpan(_buffered), Invariant, $"{id} 0 R ", out int count))
+                throw new InvalidDataException("Invalid PDF page reference.");
+            Advance(count);
+        }
         await Write("] >>\nendobj\n", token).ConfigureAwait(false);
 
         long start = _position;
         await Write($"xref\n0 {_offsets.Count}\n0000000000 65535 f \n", token).ConfigureAwait(false);
         for (int i = 1; i < _offsets.Count; i++)
-            await Write(_offsets[i].ToString("D10", Invariant) + " 00000 n \n", token).ConfigureAwait(false);
+        {
+            if (_buffer.Length - _buffered < 20)
+                await Flush(token).ConfigureAwait(false);
+            if (!Utf8.TryWrite(_buffer.AsSpan(_buffered), Invariant, $"{_offsets[i]:D10} 00000 n \n", out int count))
+                throw new InvalidDataException("Invalid PDF cross-reference offset.");
+            Advance(count);
+        }
         await Write($"trailer\n<< /Size {_offsets.Count} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n", token).ConfigureAwait(false);
         await Flush(token).ConfigureAwait(false);
     }
 
-    private Task StartObject(int id, CancellationToken token)
+    private async ValueTask StartObject(int id, CancellationToken token)
     {
         if (_position > 9_999_999_999L)
             throw new InvalidDataException("PDF exceeds the classic cross-reference table size limit.");
@@ -103,16 +119,25 @@ internal sealed class PdfDocumentWriter(Stream output) : IDisposable
             _offsets.Add(_position);
         else
             _offsets[id] = _position;
-        return Write($"{id} 0 obj\n", token);
+        if (_buffer.Length - _buffered < 18)
+            await Flush(token).ConfigureAwait(false);
+        if (!Utf8.TryWrite(_buffer.AsSpan(_buffered), Invariant, $"{id} 0 obj\n", out int count))
+            throw new InvalidDataException("Invalid PDF object number.");
+        Advance(count);
     }
 
-    private async Task Write(string value, CancellationToken token)
+    private void Advance(int count)
+    {
+        _buffered += count;
+        _position += count;
+    }
+
+    private async ValueTask Write(string value, CancellationToken token)
     {
         // All syntax strings are bounded; variable-length arrays are emitted one entry at a time.
         if (value.Length > _buffer.Length - _buffered)
             await Flush(token).ConfigureAwait(false);
-        _buffered += Encoding.Latin1.GetBytes(value, _buffer.AsSpan(_buffered));
-        _position += value.Length;
+        Advance(Encoding.Latin1.GetBytes(value, _buffer.AsSpan(_buffered)));
     }
 
     private async ValueTask WritePayload(ReadOnlyMemory<byte> data, CancellationToken token)
