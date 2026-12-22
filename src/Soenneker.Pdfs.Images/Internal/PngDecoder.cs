@@ -9,13 +9,13 @@ using System.Numerics;
 
 namespace Soenneker.Pdfs.Images.Internal;
 
-internal sealed class PngDecoder
+internal ref struct PngDecoder
 {
     internal static ReadOnlySpan<byte> Signature => [137, 80, 78, 71, 13, 10, 26, 10];
     private static readonly uint[] CrcTable = BuildCrcTable();
     private int _width, _height, _depth, _type, _channels;
     private bool _interlaced;
-    private byte[]? _palette, _transparency;
+    private ReadOnlySpan<byte> _palette, _transparency;
 
     public static PdfImage Read(ReadOnlyMemory<byte> data, int maxPixels, double dpi, CancellationToken token) =>
         new PngDecoder().Parse(data[8..], maxPixels, dpi, token);
@@ -56,7 +56,7 @@ internal sealed class PngDecoder
                 throw new InvalidDataException("PNG must start with IHDR.");
             else if (name.SequenceEqual("IDAT"u8))
             {
-                if (dataEnded || (_type == 3 && _palette is null))
+                if (dataEnded || (_type == 3 && _palette.IsEmpty))
                     throw new InvalidDataException("Invalid PNG image data order.");
                 sawData = true;
                 if (dataChunks++ == 0)
@@ -68,22 +68,22 @@ internal sealed class PngDecoder
                 dataEnded |= sawData;
                 if (name.SequenceEqual("PLTE"u8))
                 {
-                    if (sawData || _palette is not null || _transparency is not null || _type is 0 or 4 ||
+                    if (sawData || !_palette.IsEmpty || !_transparency.IsEmpty || _type is 0 or 4 ||
                         length is 0 or > 768 || length % 3 != 0 || (_type == 3 && length / 3 > 1 << _depth))
                         throw new InvalidDataException("Invalid PNG palette.");
-                    _palette = chunk.ToArray();
+                    _palette = chunk;
                 }
                 else if (name.SequenceEqual("tRNS"u8))
                 {
-                    if (sawData || _transparency is not null || !(_type switch
+                    if (sawData || !_transparency.IsEmpty || !(_type switch
                     {
                         0 => length == 2,
                         2 => length == 6,
-                        3 => _palette is not null && length > 0 && length <= _palette.Length / 3,
+                        3 => !_palette.IsEmpty && length > 0 && length <= _palette.Length / 3,
                         _ => false
                     }))
                         throw new InvalidDataException("Invalid PNG transparency.");
-                    _transparency = chunk.ToArray();
+                    _transparency = chunk;
                 }
                 else if (name.SequenceEqual("IEND"u8))
                 {
@@ -92,7 +92,7 @@ internal sealed class PngDecoder
                     ReadOnlyMemory<byte> compressed = dataChunks == 1
                         ? data.Slice(firstData, dataLength)
                         : JoinDataChunks(data.Span[(firstData - 8)..], dataLength);
-                    if (!_interlaced && _type is 0 or 2 && _depth >= 8 && _transparency is null)
+                    if (!_interlaced && _type is 0 or 2 && _depth >= 8 && _transparency.IsEmpty)
                         return EmbedOpaque(compressed, token);
                     return Decode(compressed, token);
                 }
@@ -151,7 +151,7 @@ internal sealed class PngDecoder
         int sampleBytes = _depth == 16 ? 2 : 1;
         int pixelBytes = components * sampleBytes;
         byte[] color = new byte[checked(_width * pixelBytes)];
-        byte[]? alpha = _type is 4 or 6 || _transparency is not null ? new byte[checked(_width * sampleBytes)] : null;
+        byte[]? alpha = _type is 4 or 6 || !_transparency.IsEmpty ? new byte[checked(_width * sampleBytes)] : null;
         using var colorOutput = new CompressedImageStream();
         using var alphaOutput = alpha is null ? null : new CompressedImageStream();
         using var colorEncoder = new ZLibStream(colorOutput, CompressionLevel.Fastest, true);
@@ -274,28 +274,28 @@ internal sealed class PngDecoder
         return (row[sample / perByte] >> (8 - _depth * (1 + sample % perByte))) & ((1 << _depth) - 1);
     }
 
-    private void WritePixel(ReadOnlySpan<int> s, Span<byte> color, byte[]? alpha, int index, int components)
+    private void WritePixel(scoped ReadOnlySpan<int> s, Span<byte> color, byte[]? alpha, int index, int components)
     {
         if (_type == 3)
         {
             int entry = s[0];
-            if (entry >= _palette!.Length / 3)
+            if (entry >= _palette.Length / 3)
                 throw new InvalidDataException("PNG palette index out of range.");
-            _palette.AsSpan(entry * 3, 3).CopyTo(color);
+            _palette.Slice(entry * 3, 3).CopyTo(color);
             if (alpha is not null)
-                alpha[index] = entry < _transparency!.Length ? _transparency[entry] : (byte)255;
+                alpha[index] = entry < _transparency.Length ? _transparency[entry] : (byte)255;
             return;
         }
 
         int max = (1 << _depth) - 1;
-        bool transparent = _transparency is not null;
+        bool transparent = !_transparency.IsEmpty;
         for (int c = 0; c < components; c++)
         {
             if (_depth == 16)
                 BinaryPrimitives.WriteUInt16BigEndian(color[(2 * c)..], (ushort)s[c]);
             else
                 color[c] = (byte)(s[c] * 255 / max);
-            transparent &= _transparency is not null && s[c] == BinaryPrimitives.ReadUInt16BigEndian(_transparency.AsSpan(c * 2));
+            transparent &= !_transparency.IsEmpty && s[c] == BinaryPrimitives.ReadUInt16BigEndian(_transparency.Slice(c * 2));
         }
         if (alpha is null) return;
         int opacity = transparent ? 0 : max;
