@@ -10,6 +10,8 @@
 
     <ItemGroup>
         <None Update="Fixtures/*" CopyToOutputDirectory="PreserveNewest" />
+        <PackageReference Include="Soenneker.Utils.Directory" Version="11.0.1026" />
+        <PackageReference Include="Soenneker.Utils.File" Version="11.0.2415" />
         <PackageReference Include="TUnit" Version="1.95.0" />
     </ItemGroup>
 

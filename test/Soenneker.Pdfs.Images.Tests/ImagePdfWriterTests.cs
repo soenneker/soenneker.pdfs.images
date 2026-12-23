@@ -1,3 +1,8 @@
+using Soenneker.Utils.Path;
+using Soenneker.Utils.Directory.Abstract;
+using Soenneker.Utils.MemoryStream;
+using Microsoft.Extensions.Logging.Abstractions;
+using Soenneker.Utils.File.Abstract;
 using System;
 using System.Globalization;
 using System.IO;
@@ -12,14 +17,18 @@ namespace Soenneker.Pdfs.Images.Tests;
 
 public sealed class ImagePdfWriterTests
 {
+    private static readonly IDirectoryUtil _directories = new Soenneker.Utils.Directory.DirectoryUtil(new PathUtil(), NullLogger<Soenneker.Utils.Directory.DirectoryUtil>.Instance);
+
+    private static readonly IFileUtil _files = new Soenneker.Utils.File.FileUtil(NullLogger<Soenneker.Utils.File.FileUtil>.Instance, new MemoryStreamUtil());
+
     private static string Fixture(string name) => Path.Combine(AppContext.BaseDirectory, "Fixtures", name);
 
     [Test]
     public async Task MixedPagesPreserveJpegBytesOrientationAndOffsets()
     {
-        byte[] jpeg = File.ReadAllBytes(Fixture("rotated.jpg"));
+        byte[] jpeg = await _files.ReadToBytes(Fixture("rotated.jpg"));
         using var first = new MemoryStream(jpeg);
-        using var second = File.OpenRead(Fixture("rgba.png"));
+        using var second = _files.OpenRead(Fixture("rgba.png"));
         using var output = new MemoryStream();
         await ImagePdfWriter.WriteAsync([first, second], output, new ImagePdfOptions { Dpi = 72 });
         byte[] bytes = output.ToArray();
@@ -45,7 +54,7 @@ public sealed class ImagePdfWriterTests
     [Arguments("rgba.png")]
     public async Task TransparencyAndInterlacingPreservePixels(string name)
     {
-        using var source = File.OpenRead(Fixture(name));
+        using var source = _files.OpenRead(Fixture(name));
         using var destination = new MemoryStream();
         await ImagePdfWriter.WriteAsync(source, destination);
         byte[][] planes = InflateImages(destination.ToArray());
@@ -63,8 +72,8 @@ public sealed class ImagePdfWriterTests
     public async Task SupportsSubBytePaletteAndSixteenBitGray()
     {
         using var output = new MemoryStream();
-        using var indexed = File.OpenRead(Fixture("indexed.png"));
-        using var gray = File.OpenRead(Fixture("gray16.png"));
+        using var indexed = _files.OpenRead(Fixture("indexed.png"));
+        using var gray = _files.OpenRead(Fixture("gray16.png"));
         await ImagePdfWriter.WriteAsync([indexed, gray], output);
         byte[][] images = InflateImages(output.ToArray());
         Check(images[0].Distinct().Order().SequenceEqual((byte[])[0,85,170,255]));
@@ -81,7 +90,7 @@ public sealed class ImagePdfWriterTests
     [Arguments("pages")]
     public async Task RejectsCorruptionAndLimits(string condition)
     {
-        byte[] bytes = File.ReadAllBytes(Fixture(condition == "truncated" ? "rotated.jpg" : "rgba.png"));
+        byte[] bytes = await _files.ReadToBytes(Fixture(condition == "truncated" ? "rotated.jpg" : "rgba.png"));
         if (condition == "crc") bytes[31] ^= 1;
         if (condition == "truncated") Array.Resize(ref bytes, bytes.Length - 2);
         var options = condition switch
@@ -101,8 +110,8 @@ public sealed class ImagePdfWriterTests
     [Test]
     public async Task PixelBudgetIsCumulativeAndReportsTheFailingPage()
     {
-        using var first = File.OpenRead(Fixture("rgba.png"));
-        using var second = File.OpenRead(Fixture("rotated.jpg"));
+        using var first = _files.OpenRead(Fixture("rgba.png"));
+        using var second = _files.OpenRead(Fixture("rotated.jpg"));
         using var output = new MemoryStream();
         var options = new ImagePdfOptions { MaxTotalPixels = 4095 };
         var error = await Assert.ThrowsAsync<InvalidDataException>(() => ImagePdfWriter.WriteAsync([first, second], output, options));
@@ -115,7 +124,7 @@ public sealed class ImagePdfWriterTests
     [Test]
     public async Task PhotoMetadataRemovalPreservesOrientationAndScanBytes()
     {
-        byte[] jpeg = File.ReadAllBytes(Fixture("rotated.jpg"));
+        byte[] jpeg = await _files.ReadToBytes(Fixture("rotated.jpg"));
         // Insert APP13 after SOI and a comment after the last progressive scan.
         byte[] tagged = [.. jpeg[..2], 255, 237, 0, 8, .. "secret"u8, .. jpeg[2..^2],
                          255, 254, 0, 9, .. "private"u8, .. jpeg[^2..]];
@@ -134,7 +143,7 @@ public sealed class ImagePdfWriterTests
     {
         using var compressedImage = new MemoryStream();
         using (var encoder = new GZipStream(compressedImage, CompressionMode.Compress, true))
-            await encoder.WriteAsync(File.ReadAllBytes(Fixture("indexed.png")));
+            await encoder.WriteAsync(await _files.ReadToBytes(Fixture("indexed.png")));
         compressedImage.Position = 0;
         using var image = new GZipStream(compressedImage, CompressionMode.Decompress);
         using var compressedPdf = new MemoryStream();
@@ -156,7 +165,7 @@ public sealed class ImagePdfWriterTests
     {
         using var empty = new MemoryStream();
         await Assert.ThrowsAsync<ArgumentException>(() => ImagePdfWriter.WriteAsync(Array.Empty<Stream>(), empty));
-        using var image = File.OpenRead(Fixture("rgba.png"));
+        using var image = _files.OpenRead(Fixture("rgba.png"));
         using var existing = new MemoryStream(new byte[16]);
         await Assert.ThrowsAsync<ArgumentException>(() => ImagePdfWriter.WriteAsync(image, existing));
         Check(image.Position == 0 && existing.Position == 0);
@@ -165,28 +174,28 @@ public sealed class ImagePdfWriterTests
     [Test]
     public async Task FileReplacementIsAtomicOnLateFailureAndCancellation()
     {
-        string directory = Directory.CreateTempSubdirectory().FullName;
+        string directory = await _directories.CreateTempDirectory();
         string target = Path.Combine(directory, "report.pdf");
         try
         {
-            await File.WriteAllTextAsync(target, "original");
+            await _files.Write(target, "original");
             await Assert.ThrowsAsync<FileNotFoundException>(() => ImagePdfWriter.WriteFileAsync([Fixture("gray16.png"), Path.Combine(directory,"missing")], target));
             await Assert.ThrowsAsync<OperationCanceledException>(() => ImagePdfWriter.WriteFileAsync([Fixture("gray16.png")], target, cancellationToken: new CancellationToken(true)));
-            Check(File.ReadAllText(target) == "original" && Directory.GetFiles(directory).Length == 1);
+            Check((await _files.Read(target)) == "original" && (await _directories.GetFilesByExtension(directory, "")).Count == 1);
             await ImagePdfWriter.WriteFileAsync([Fixture("gray16.png")], target);
-            Check(File.ReadAllText(target).StartsWith("%PDF-", StringComparison.Ordinal));
+            Check((await _files.Read(target)).StartsWith("%PDF-", StringComparison.Ordinal));
         }
         finally
         {
-            File.Delete(target);
-            Directory.Delete(directory);
+            await _files.Delete(target);
+            await _directories.Delete(directory);
         }
     }
 
     [Test]
     public async Task InterlacedRowsRetainSixteenBitColorAndAlpha()
     {
-        using var input = File.OpenRead(Fixture("odd-adam7.png"));
+        using var input = _files.OpenRead(Fixture("odd-adam7.png"));
         using var output = new MemoryStream();
         await ImagePdfWriter.WriteAsync(input, output);
         byte[][] planes = InflateImages(output.ToArray());
@@ -206,7 +215,7 @@ public sealed class ImagePdfWriterTests
     [Test]
     public async Task BorrowedInputRespectsSegmentOriginAndPosition()
     {
-        byte[] jpeg = File.ReadAllBytes(Fixture("rotated.jpg"));
+        byte[] jpeg = await _files.ReadToBytes(Fixture("rotated.jpg"));
         byte[] padded = [1, 2, 3, .. jpeg, 4];
         using var input = new MemoryStream(padded, 1, jpeg.Length + 2, false, true) { Position = 2 };
         using var output = new MemoryStream();
